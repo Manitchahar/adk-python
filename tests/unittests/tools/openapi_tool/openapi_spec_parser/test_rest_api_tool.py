@@ -6006,7 +6006,8 @@ async def test_call_sends_body_for_parameterized_media_type(
         (["x", "\u00fc"], [(None, None, b"x"), (None, None, b"\xc3\xbc")]),
         ([{"a": 1}], [(None, "application/json", b'{"a": 1}')]),
         (None, []),
-        ("x", [("upload", "application/octet-stream", b"x")]),
+        ("x", [(None, None, b"x")]),
+        ([["x"]], [(None, "application/json", b'["x"]')]),
         (b"x", [("upload", "application/octet-stream", b"x")]),
         (("a.txt", b"x", "text/plain"), [("a.txt", "text/plain", b"x")]),
     ],
@@ -6040,11 +6041,54 @@ async def test_call_encodes_multipart_field(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "schema, value",
+    [
+        (OpenAPISchema(type="string", format="binary"), "x"),
+        (
+            OpenAPISchema(
+                type="string", contentMediaType="application/octet-stream"
+            ),
+            "x",
+        ),
+        (
+            OpenAPISchema(
+                type="array",
+                items=OpenAPISchema(type="string", format="binary"),
+            ),
+            ["x"],
+        ),
+        (
+            OpenAPISchema(
+                anyOf=[
+                    OpenAPISchema(type="string", format="binary"),
+                    OpenAPISchema(type="null"),
+                ]
+            ),
+            "x",
+        ),
+    ],
+)
+async def test_call_sends_binary_multipart_string_as_file(
+    schema: OpenAPISchema, value: object
+) -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(type="object", properties={"field": schema}),
+      args={"field": value},
+  )
+
+  (request,) = captured_requests
+  assert b'name="field"; filename="upload"' in request.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "value, expected_values",
     [
         ({"a": "x"}, ['{"a": "x"}']),
         ([{"a": 1}, {"b": True}], ['{"a": 1}', '{"b": true}']),
         ([1, True], ["1", "true"]),
+        ([["x", True]], ['["x", true]']),
         (False, ["false"]),
         (None, [""]),
     ],

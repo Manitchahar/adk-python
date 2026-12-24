@@ -629,7 +629,7 @@ class RestApiTool(BaseTool):
           )
         elif base_mime_type == "multipart/form-data":
           body_kwargs["files"] = (
-              _to_multipart_fields(body_data)
+              _to_multipart_fields(body_data, schema)
               if isinstance(body_data, dict)
               else body_data
           )
@@ -949,13 +949,13 @@ class RestApiTool(BaseTool):
 
 
 def _to_urlencoded_fields(body: dict[str, object]) -> dict[str, object]:
-  """JSON-encodes the objects in a form body, which httpx would send as a repr.
+  """JSON-encodes nested values in a form body, which httpx sends as a repr.
 
   httpx already encodes primitives and repeats the key for a list.
   """
 
   def encode(value: object) -> object:
-    return json.dumps(value) if isinstance(value, dict) else value
+    return json.dumps(value) if isinstance(value, (dict, list)) else value
 
   return {
       name: (
@@ -967,24 +967,41 @@ def _to_urlencoded_fields(body: dict[str, object]) -> dict[str, object]:
   }
 
 
-def _to_multipart_fields(body: dict[str, object]) -> list[tuple[str, Any]]:
+def _is_binary_schema(schema: object) -> bool:
+  """Returns whether a multipart property, or its items, is declared as a file."""
+  if not isinstance(schema, Schema):
+    return False
+  return bool(
+      schema.format in ("binary", "byte", "base64")
+      or schema.contentEncoding
+      or schema.contentMediaType
+      or _is_binary_schema(schema.items)
+      or any(_is_binary_schema(option) for option in schema.anyOf or [])
+  )
+
+
+def _to_multipart_fields(
+    body: dict[str, object], schema: Schema
+) -> list[tuple[str, Any]]:
   """Converts a multipart body to the `files` entries httpx expects.
 
   httpx treats every `files` value as a file, so other values need a part
   without a filename. Following OpenAPI's defaults, primitives are sent as text,
   objects as `application/json`, and arrays as one part per item. `None` is
-  omitted. Strings, bytes, file objects, and httpx file tuples are left for
-  httpx to encode.
+  omitted. Strings declared as binary, bytes, file objects, and httpx file tuples
+  are left for httpx to send as files.
   """
   fields: list[tuple[str, Any]] = []
+  properties = schema.properties or {}
   for name, value in body.items():
+    is_binary = _is_binary_schema(properties.get(name))
     for item in value if isinstance(value, list) else [value]:
       if item is None:
         continue
       if isinstance(item, (dict, list)):
         item = (None, json.dumps(item), "application/json")
       elif isinstance(item, (bool, int, float)) or (
-          isinstance(item, str) and isinstance(value, list)
+          isinstance(item, str) and not is_binary
       ):
         item = (None, _to_param_string(item))
       fields.append((name, item))
