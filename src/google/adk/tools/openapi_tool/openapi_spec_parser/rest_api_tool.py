@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email.message
+import json
 import logging
 import ssl
 from typing import Any
@@ -621,9 +622,17 @@ class RestApiTool(BaseTool):
           if body_data is not None:
             body_kwargs["json"] = body_data
         elif base_mime_type == "application/x-www-form-urlencoded":
-          body_kwargs["data"] = body_data
+          body_kwargs["data"] = (
+              _to_urlencoded_fields(body_data)
+              if isinstance(body_data, dict)
+              else body_data
+          )
         elif base_mime_type == "multipart/form-data":
-          body_kwargs["files"] = body_data
+          body_kwargs["files"] = (
+              _to_multipart_fields(body_data)
+              if isinstance(body_data, dict)
+              else body_data
+          )
         elif base_mime_type in ("application/octet-stream", "text/plain"):
           if isinstance(body_data, str):
             content_type = email.message.Message()
@@ -937,6 +946,49 @@ class RestApiTool(BaseTool):
         f' endpoint="{self.endpoint}", operation="{self.operation}",'
         f' auth_scheme="{self.auth_scheme}")'
     )
+
+
+def _to_urlencoded_fields(body: dict[str, object]) -> dict[str, object]:
+  """JSON-encodes the objects in a form body, which httpx would send as a repr.
+
+  httpx already encodes primitives and repeats the key for a list.
+  """
+
+  def encode(value: object) -> object:
+    return json.dumps(value) if isinstance(value, dict) else value
+
+  return {
+      name: (
+          [encode(item) for item in value]
+          if isinstance(value, list)
+          else encode(value)
+      )
+      for name, value in body.items()
+  }
+
+
+def _to_multipart_fields(body: dict[str, object]) -> list[tuple[str, Any]]:
+  """Converts a multipart body to the `files` entries httpx expects.
+
+  httpx treats every `files` value as a file, so other values need a part
+  without a filename. Following OpenAPI's defaults, primitives are sent as text,
+  objects as `application/json`, and arrays as one part per item. `None` is
+  omitted. Strings, bytes, file objects, and httpx file tuples are left for
+  httpx to encode.
+  """
+  fields: list[tuple[str, Any]] = []
+  for name, value in body.items():
+    for item in value if isinstance(value, list) else [value]:
+      if item is None:
+        continue
+      if isinstance(item, (dict, list)):
+        item = (None, json.dumps(item), "application/json")
+      elif isinstance(item, (bool, int, float)) or (
+          isinstance(item, str) and isinstance(value, list)
+      ):
+        item = (None, _to_param_string(item))
+      fields.append((name, item))
+  return fields
 
 
 def _serialize_query_param(

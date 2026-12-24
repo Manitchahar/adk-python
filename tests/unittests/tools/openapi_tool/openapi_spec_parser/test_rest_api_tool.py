@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import email
 import json
 import os
 import socket
@@ -22,6 +23,7 @@ from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import MediaType
@@ -3040,7 +3042,7 @@ class TestRestApiTool:
 
     request_params = tool._prepare_request_params(params, kwargs)
 
-    assert request_params["files"] == {"file1": b"file_content"}
+    assert request_params["files"] == [("file1", b"file_content")]
     # For multipart/form-data the boundary-bearing Content-Type must be set by
     # httpx (from the `files` payload), not forced here. Forcing a boundary-less
     # "multipart/form-data" header would override the boundary httpx generates
@@ -5990,6 +5992,77 @@ async def test_call_sends_body_for_parameterized_media_type(
   else:
     assert request.content == expected_content
   assert request.headers["Content-Type"] == mime_type
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value, expected_parts",
+    [
+        (5, [(None, None, b"5")]),
+        (1.5, [(None, None, b"1.5")]),
+        (True, [(None, None, b"true")]),
+        ({"a": "x"}, [(None, "application/json", b'{"a": "x"}')]),
+        ([1, False], [(None, None, b"1"), (None, None, b"false")]),
+        (["x", "\u00fc"], [(None, None, b"x"), (None, None, b"\xc3\xbc")]),
+        ([{"a": 1}], [(None, "application/json", b'{"a": 1}')]),
+        (None, []),
+        ("x", [("upload", "application/octet-stream", b"x")]),
+        (b"x", [("upload", "application/octet-stream", b"x")]),
+        (("a.txt", b"x", "text/plain"), [("a.txt", "text/plain", b"x")]),
+    ],
+)
+async def test_call_encodes_multipart_field(
+    value: object, expected_parts: list[tuple[str | None, str | None, bytes]]
+) -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          type="object",
+          properties={"field": OpenAPISchema(), "file": OpenAPISchema()},
+      ),
+      args={"field": value, "file": b"content"},
+  )
+
+  (request,) = captured_requests
+  message = email.message_from_bytes(
+      b"Content-Type: "
+      + request.headers["Content-Type"].encode()
+      + b"\r\n\r\n"
+      + request.content
+  )
+  parts = [
+      (part.get_filename(), part["Content-Type"], part.get_payload(decode=True))
+      for part in message.get_payload()
+      if part.get_param("name", header="Content-Disposition") == "field"
+  ]
+  assert parts == expected_parts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value, expected_values",
+    [
+        ({"a": "x"}, ['{"a": "x"}']),
+        ([{"a": 1}, {"b": True}], ['{"a": 1}', '{"b": true}']),
+        ([1, True], ["1", "true"]),
+        (False, ["false"]),
+        (None, [""]),
+    ],
+)
+async def test_call_encodes_urlencoded_field(
+    value: object, expected_values: list[str]
+) -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="application/x-www-form-urlencoded",
+      schema=OpenAPISchema(
+          type="object", properties={"field": OpenAPISchema()}
+      ),
+      args={"field": value},
+  )
+
+  (request,) = captured_requests
+  fields = parse_qs(request.content.decode(), keep_blank_values=True)
+  assert fields == {"field": expected_values}
 
 
 @pytest.mark.asyncio
